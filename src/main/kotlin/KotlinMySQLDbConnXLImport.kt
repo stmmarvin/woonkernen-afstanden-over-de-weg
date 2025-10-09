@@ -1,89 +1,107 @@
+import org.apache.poi.ss.usermodel.CellType
+import org.apache.poi.ss.usermodel.DataFormatter
+import org.apache.poi.util.IOUtils
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
 import java.io.FileInputStream
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.PreparedStatement
+import java.util.Locale
 
 fun main() {
-    // --- ⚙️ INSTELLINGEN ---
-    Class.forName("com.mysql.cj.jdbc.Driver") // Laad de MySQL JDBC
-    val dbUrl = "jdbc:mysql://localhost:3306/your_schema?useSSL=false"
+    Class.forName("com.mysql.cj.jdbc.Driver")
+
+    // --- CONFIGURATION ---
+    // Load the MySQL JDBC driver.
+    val dbUrl = "jdbc:mysql://localhost:3306/your_schema?useSSL=false&rewriteBatchedStatements=true&cachePrepStmts=true&useServerPrepStmts=false&allowLoadLocalInfile=true"
     val dbUser = "root"
     val dbPass = ""
-    val excelFilePath = "C:\\Users\\marvi\\OneDrive\\Documenten\\woonkernen-2017-afstanden-over-de-weg 1.xlsx"
 
+    val excelFilePath = "C:\\Users\\marvi\\OneDrive\\Documenten\\woonkernen-2017-afstanden-over-de-weg 1.xlsx"
     val sql = "INSERT INTO Afstanden_Woonkernen (Van_Postcode, Naar_Postcode, Afstand_Km) VALUES (?, ?, ?)"
 
-    // --- VERBINDING EN IMPORT ---
     var connection: Connection? = null
     var pstmt: PreparedStatement? = null
 
     try {
-        // Stap 1: Maak verbinding met de database
+        // connect
         connection = DriverManager.getConnection(dbUrl, dbUser, dbPass)
-        println("✅ Stap 1: Databaseverbinding succesvol.")
-
-        connection.autoCommit = false // Zet auto-commit uit voor batch-verwerking
+        println("Step 1: Database connection successful.")
+        connection.autoCommit = false
         pstmt = connection.prepareStatement(sql)
 
-        var rijenInBatch = 0
+        // voorkom POI size-limiet errors (optioneel, had je eerder)
+        IOUtils.setByteArrayMaxOverride(600_000_000)
+
+        val dataFormatter = DataFormatter()
+        val batchSize = 5000
+        var rowsInBatch = 0
+        var totalInserted = 0L
+
         FileInputStream(excelFilePath).use { fis ->
-            // Stap 2: Open en lees het Excel-bestand
-            println("✅ Stap 2: Excel-bestand geopend vanaf pad: $excelFilePath")
+            println("Step 2: Excel file opened from path: $excelFilePath")
             val workbook = XSSFWorkbook(fis)
             val sheet = workbook.getSheetAt(0)
-            println("   -> Aantal rijen in sheet: ${sheet.lastRowNum}")
-
-            // Lees de bestemmingen uit de header-rij
+            println("   -> Number of rows in sheet: ${sheet.lastRowNum}")
             val headerRow = sheet.getRow(0)
-            val bestemmingen = mutableListOf<String>()
-            for (cellIndex in 1 until headerRow.lastCellNum) {
-                bestemmingen.add(headerRow.getCell(cellIndex).toString())
-            }
-            println("   -> Aantal bestemmingen in header gevonden: ${bestemmingen.size}")
 
-            // Stap 3: Verwerk de data-rijen
+            val destinations = mutableListOf<String>()
+            for (cell in headerRow) {
+                if (cell.columnIndex == 0) continue
+                destinations.add(dataFormatter.formatCellValue(cell).trim())
+            }
+            println("   -> Number of destinations found in header: ${destinations.size}")
+
+            val totalExpected = sheet.lastRowNum.toLong() * destinations.size.toLong()
+
             for (rowIndex in 1..sheet.lastRowNum) {
                 val currentRow = sheet.getRow(rowIndex) ?: continue
-                val vanWoonkern = currentRow.getCell(0).toString()
+                val fromPostcode = dataFormatter.formatCellValue(currentRow.getCell(0)).trim()
 
                 for (cellIndex in 1 until currentRow.lastCellNum) {
-                    val afstandCell = currentRow.getCell(cellIndex)
-                    if (afstandCell != null) {
-                        val afstand = afstandCell.numericCellValue
-                        val naarWoonkern = bestemmingen[cellIndex - 1] // Correcte bestemming koppelen
+                    val distanceCell = currentRow.getCell(cellIndex)
+                    if (distanceCell != null && distanceCell.cellType != CellType.BLANK) {
+                        val distance = distanceCell.numericCellValue
+                        val toPostcode = destinations[cellIndex - 1]
 
-                        // Voeg data toe aan de batch voor later invoegen
-                        pstmt.setString(1, vanWoonkern)
-                        pstmt.setString(2, naarWoonkern)
-                        pstmt.setDouble(3, afstand)
+                        pstmt.setString(1, fromPostcode)
+                        pstmt.setString(2, toPostcode)
+                        pstmt.setDouble(3, distance)
                         pstmt.addBatch()
-                        rijenInBatch++
+                        rowsInBatch++
+
+                        // Execute batch if the batch size is reached
+                        if (rowsInBatch >= batchSize) {
+                            pstmt.executeBatch()
+                            pstmt.clearBatch()
+                            connection.commit()
+                            totalInserted += rowsInBatch
+                            val pct = totalInserted * 100.0 / totalExpected
+                            println("   -> $totalInserted records inserted so far... (${String.format(Locale.US, "%.2f", pct)}%)")
+                                rowsInBatch = 0
+                            }
+                        }
                     }
                 }
-            }
-            println("✅ Stap 3: Alle rijen verwerkt. Totaal records voorbereid: $rijenInBatch")
-        }
 
-        // Stap 4: Voer de batch-import uit
-        if (rijenInBatch > 0) {
-            println("⏳ Bezig met importeren naar de database...")
-            pstmt.executeBatch()
-            connection.commit() // Sla de wijzigingen definitief op
-            println("✅ Stap 4: Import succesvol voltooid!")
-        } else {
-            println("⚠️ Waarschuwing: Geen rijen gevonden om te importeren.")
-        }
+                if (rowsInBatch > 0) {
+                    pstmt.executeBatch()
+                    pstmt.clearBatch()
+                    connection.commit()
+                    totalInserted += rowsInBatch
+                    val pct = totalInserted * 100.0 / totalExpected
+                    println("   -> Final flush. Total inserted: $totalInserted (${String.format(Locale.US, "%.2f", pct)}%)")
+                    }
+                            println("Step 4: Import finished. Total inserted: $totalInserted")
+                }
 
-    } catch (e: Exception) {
-        // Bij een fout, print de details en draai alles terug
-        println("❌ FOUT: Er is een fout opgetreden tijdens het importeren.")
-        e.printStackTrace()
-        connection?.rollback()
-    } finally {
-        // Stap 5: Sluit alles netjes af
-        pstmt?.close()
-        connection?.close()
-        println("✅ Stap 5: Script is klaar. Verbindingen gesloten.")
-    }
-}
+            } catch (e: Exception) {
+            println("❌ ERROR: ${e.message}")
+            e.printStackTrace()
+            connection?.rollback()
+        } finally {
+            pstmt?.close()
+            connection?.close()
+            println("Step 5: Script finished. Connections closed.")
+        }
+  }
